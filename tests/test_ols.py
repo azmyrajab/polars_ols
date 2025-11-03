@@ -348,9 +348,9 @@ def test_fit_multi_collinear(n_features: int, solve_method: str):
     coef_expected = np.linalg.lstsq(x, y, rcond=1.0e-16)[0]  # similar to -1 (machine precision)
 
     if solve_method == "svd":
-        assert np.allclose(
-            coef, coef_expected, rtol=1.0e-2, atol=1.0e-2
-        ), f"norm coef={np.linalg.norm(coef)}, norm expected: {np.linalg.norm(coef_expected)}"
+        assert np.allclose(coef, coef_expected, rtol=1.0e-2, atol=1.0e-2), (
+            f"norm coef={np.linalg.norm(coef)}, norm expected: {np.linalg.norm(coef_expected)}"
+        )
         assert np.allclose(x @ coef, x @ coef_expected, rtol=1.0e-4, atol=1.0e-4)
     else:
         assert ~np.isnan(coef).any()

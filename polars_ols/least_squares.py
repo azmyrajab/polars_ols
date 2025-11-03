@@ -72,9 +72,9 @@ class Kwargs:
 
     def __post_init__(self):
         # rust code does validate all options, but prefer to fail, on some, early
-        assert (
-            self.null_policy in _VALID_NULL_POLICIES
-        ), f"'null_policy' must be one of {_VALID_NULL_POLICIES}. You passed: {self.null_policy}"
+        assert self.null_policy in _VALID_NULL_POLICIES, (
+            f"'null_policy' must be one of {_VALID_NULL_POLICIES}. You passed: {self.null_policy}"
+        )
 
 
 @dataclass
@@ -110,12 +110,12 @@ class OLSKwargs(Kwargs):
         # rust code does validate all options, but prefer to fail, on some, early
         valid_ols_policies = _VALID_NULL_POLICIES - {"drop_window"}
         # 'drop_window' is specific to rolling window models.
-        assert (
-            self.null_policy in valid_ols_policies
-        ), f"'null_policy' must be one of {valid_ols_policies}. You passed: {self.null_policy}"
-        assert (
-            self.solve_method in _VALID_SOLVE_METHODS
-        ), f"'solve_method' must be one of {_VALID_SOLVE_METHODS}. You passed: {self.solve_method}"
+        assert self.null_policy in valid_ols_policies, (
+            f"'null_policy' must be one of {valid_ols_policies}. You passed: {self.null_policy}"
+        )
+        assert self.solve_method in _VALID_SOLVE_METHODS, (
+            f"'solve_method' must be one of {_VALID_SOLVE_METHODS}. You passed: {self.solve_method}"
+        )
 
 
 @dataclass
