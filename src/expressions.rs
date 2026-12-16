@@ -1,7 +1,7 @@
 #![allow(clippy::unit_arg, clippy::unused_unit)]
 
 use ndarray::{s, Array, Array1, Array2, Axis};
-use polars::datatypes::{DataType, Field, Float64Type};
+use polars::datatypes::{DataType, Field, Float64Type, ListChunked};
 use polars::error::{polars_err, PolarsResult};
 use polars::frame::DataFrame;
 use polars::prelude::{
@@ -107,6 +107,13 @@ fn coefficients_struct_dtype(input_fields: &[Field]) -> PolarsResult<Field> {
     Ok(Field::new(
         "coefficients",
         DataType::Struct(input_fields[1..].to_vec()),
+    ))
+}
+
+fn window_residuals_dtype(_input_fields: &[Field]) -> PolarsResult<Field> {
+    Ok(Field::new(
+        "window_residuals",
+        DataType::List(Box::new(DataType::Float64)),
     ))
 }
 
@@ -305,6 +312,8 @@ pub struct OLSKwargs {
     solve_method: Option<String>,
     null_policy: Option<String>,
     rcond: Option<f64>,
+    // set by the python layer for weighted statistics: sqrt(sample weights) is the last input
+    has_sample_weights: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -469,16 +478,30 @@ fn statistics_struct_dtype(_input_fields: &[Field]) -> PolarsResult<Field> {
 fn least_squares_statistics(inputs: &[Series], kwargs: OLSKwargs) -> PolarsResult<Series> {
     let null_policy = kwargs.get_null_policy();
     let is_valid = compute_is_valid_mask(inputs, &null_policy, None);
-    let (y_fit, x_fit) = convert_polars_to_ndarray(inputs, &null_policy, is_valid.as_ref());
+    let (y_fit, x) = convert_polars_to_ndarray(inputs, &null_policy, is_valid.as_ref());
+
+    // for weighted regressions the last input holds sqrt(sample weights), which is never null
+    // (so null handling is unaffected); split it off from the features.
+    let has_sample_weights = kwargs.has_sample_weights.unwrap_or(false);
+    let n_features = inputs.len() - 1 - usize::from(has_sample_weights);
+    let (x_fit, sqrt_weights) = if has_sample_weights {
+        let sqrt_weights = x.column(n_features).to_owned();
+        (x.slice(s![.., ..n_features]).to_owned(), Some(sqrt_weights))
+    } else {
+        (x, None)
+    };
 
     let lambda = kwargs.alpha.unwrap();
     let coefficients = _get_least_squares_coefficients(&y_fit, &x_fit, kwargs);
     let predictions = x_fit.dot(&coefficients);
 
-    let residual_metrics = compute_residual_metrics(&y_fit, &predictions);
+    let residual_metrics = compute_residual_metrics(&y_fit, &predictions, sqrt_weights.as_ref());
     let feature_metrics = compute_feature_metrics(&x_fit, &y_fit, lambda);
 
-    let feature_names: Vec<&str> = inputs[1..].iter().map(|input| input.name()).collect();
+    let feature_names: Vec<&str> = inputs[1..=n_features]
+        .iter()
+        .map(|input| input.name())
+        .collect();
     let feature_names = Series::from_iter(feature_names);
 
     // Create a DataFrame with a single row for the metrics
@@ -698,6 +721,111 @@ fn rolling_least_squares(inputs: &[Series], kwargs: RollingKwargs) -> PolarsResu
         is_valid.as_ref(),
         inputs[0].name(),
     ))
+}
+
+#[polars_expr(output_type_func=window_residuals_dtype)]
+fn rolling_least_squares_window_residuals(
+    inputs: &[Series],
+    kwargs: RollingKwargs,
+) -> PolarsResult<Series> {
+    let null_policy = kwargs.get_null_policy();
+    if !matches!(null_policy, NullPolicy::Ignore | NullPolicy::DropWindow) {
+        return Err(polars_err!(
+            InvalidOperation:
+            "mode='window_residuals' currently supports only null_policy='ignore' \
+             or null_policy='drop_window'"
+        ));
+    }
+
+    let min_periods = kwargs.min_periods.unwrap_or(0);
+    if min_periods != kwargs.window_size {
+        return Err(polars_err!(
+            InvalidOperation:
+            "mode='window_residuals' currently requires min_periods to equal window_size"
+        ));
+    }
+
+    if null_policy == NullPolicy::Ignore && inputs.iter().any(|s| s.null_count() > 0) {
+        return Err(polars_err!(
+            InvalidOperation:
+            "mode='window_residuals' with null_policy='ignore' requires inputs with no nulls; \
+             use null_policy='drop_window' to return null for incomplete windows"
+        ));
+    }
+
+    let is_valid = if null_policy == NullPolicy::DropWindow {
+        let is_valid_mask = compute_is_valid_mask(inputs, &null_policy, None);
+        convert_is_valid_mask_to_vec(&is_valid_mask, inputs[0].len())
+    } else {
+        vec![true; inputs[0].len()]
+    };
+    let (y, x) = convert_polars_to_ndarray(inputs, &NullPolicy::Zero, None);
+    let n = y.len();
+    let window_size = kwargs.window_size;
+    let solver_is_valid = vec![true; n];
+    let coefficients = solve_rolling_ols(
+        &y,
+        &x,
+        window_size,
+        kwargs.min_periods,
+        kwargs.use_woodbury,
+        kwargs.alpha,
+        &solver_is_valid,
+        NullPolicy::Ignore,
+    );
+
+    if n < window_size {
+        return Ok(ListChunked::full_null_with_dtype(
+            inputs[0].name().into(),
+            n,
+            &DataType::Float64,
+        )
+        .into_series());
+    }
+
+    let mut residual_windows: Vec<Option<Series>> = Vec::with_capacity(n);
+    let mut has_valid_window = false;
+    for i in 0..n {
+        if i + 1 < window_size {
+            residual_windows.push(None);
+            continue;
+        }
+
+        let beta = coefficients.row(i);
+        if !beta.iter().all(|value| value.is_finite()) {
+            residual_windows.push(None);
+            continue;
+        }
+
+        let window_start = i + 1 - window_size;
+        if !is_valid[window_start..i + 1].iter().all(|valid| *valid) {
+            residual_windows.push(None);
+            continue;
+        }
+
+        let x_window = x.slice(s![window_start..i + 1, ..]);
+        let y_window = y.slice(s![window_start..i + 1]);
+        let predictions = x_window.dot(&beta);
+        let residuals = (&y_window - &predictions).to_vec();
+        has_valid_window = true;
+        residual_windows.push(Some(Series::from_vec("", residuals)));
+    }
+
+    if !has_valid_window {
+        return Ok(ListChunked::full_null_with_dtype(
+            inputs[0].name().into(),
+            n,
+            &DataType::Float64,
+        )
+        .into_series());
+    }
+
+    let series = residual_windows
+        .into_iter()
+        .collect::<ListChunked>()
+        .into_series()
+        .with_name(inputs[0].name());
+    Ok(series)
 }
 
 /// This function provides a convenience expression to multiply fitted coefficients with features,
