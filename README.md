@@ -9,7 +9,7 @@ them as simple polars expressions which can easily be integrated into your workf
 
 ### Why?
 
-1. **High Performance**: implementations are written in rust and make use of optimized rust linear-algebra crates & LAPACK routines. See [benchmark](#benchmark) section.
+1. **High Performance**: implementations are written in rust and make use of the Rust linear algebra libraries faer and ndarray. See [benchmark](#benchmark) section.
 2. **Polars Integration**: avoids unnecessary conversions from lazy to eager mode and to external libraries (e.g. numpy, sklearn) to do simple linear regressions.
 Chain least squares formulae like any other expression in polars.
 3. **Efficient Implementations**:
@@ -22,7 +22,13 @@ Chain least squares formulae like any other expression in polars.
 Installation
 ------------
 
-First, you need to [install Polars](https://pola-rs.github.io/polars/user-guide/installation/). Then run the below to install the `polars-ols` extension:
+Version 1.0 requires Python 3.11+ and Polars 2.2 or later in the 2.x series.
+Use the 0.x releases for older environments. Install `polars-ols[formula]` to use Patsy formulas.
+
+All platforms now use faer for SVD. The benchmark results below predate this change.
+To build from source, install stable Rust and run `make install test`.
+
+Install the extension with pip
 ```console
 pip install polars-ols
 ```
@@ -47,18 +53,26 @@ Please refer to the [tests](./tests/test_ols.py) or [demo notebook](./notebooks/
 import polars as pl
 import polars_ols as pls  # registers 'least_squares' namespace
 
-df = pl.DataFrame({"y": [1.16, -2.16, -1.57, 0.21, 0.22, 1.6, -2.11, -2.92, -0.86, 0.47],
-                   "x1": [0.72, -2.43, -0.63, 0.05, -0.07, 0.65, -0.02, -1.64, -0.92, -0.27],
-                   "x2": [0.24, 0.18, -0.95, 0.23, 0.44, 1.01, -2.08, -1.36, 0.01, 0.75],
-                   "group": [1, 1, 1, 1, 1, 2, 2, 2, 2, 2],
-                   "weights": [0.34, 0.97, 0.39, 0.8, 0.57, 0.41, 0.19, 0.87, 0.06, 0.34],
-                   })
+df = pl.DataFrame(
+    {
+        "y": [1.16, -2.16, -1.57, 0.21, 0.22, 1.6, -2.11, -2.92, -0.86, 0.47],
+        "x1": [0.72, -2.43, -0.63, 0.05, -0.07, 0.65, -0.02, -1.64, -0.92, -0.27],
+        "x2": [0.24, 0.18, -0.95, 0.23, 0.44, 1.01, -2.08, -1.36, 0.01, 0.75],
+        "group": [1, 1, 1, 1, 1, 2, 2, 2, 2, 2],
+        "weights": [0.34, 0.97, 0.39, 0.8, 0.57, 0.41, 0.19, 0.87, 0.06, 0.34],
+    }
+)
 
-lasso_expr = pl.col("y").least_squares.lasso("x1", "x2", alpha=0.0001, add_intercept=True).over("group")
-wls_expr = pls.compute_least_squares_from_formula("y ~ x1 + x2 -1", sample_weights=pl.col("weights"))
+lasso_expr = (
+    pl.col("y").least_squares.lasso("x1", "x2", alpha=0.0001, add_intercept=True).over("group")
+)
+wls_expr = pls.compute_least_squares_from_formula(
+    "y ~ x1 + x2 -1", sample_weights=pl.col("weights")
+)
 
-predictions = df.with_columns(lasso_expr.round(2).alias("predictions_lasso"),
-                              wls_expr.round(2).alias("predictions_wls"))
+predictions = df.with_columns(
+    lasso_expr.round(2).alias("predictions_lasso"), wls_expr.round(2).alias("predictions_wls")
+)
 
 print(predictions.head(5))
 ```
@@ -85,11 +99,17 @@ In case `"coefficients"` is set the output is a [polars Struct](https://docs.pol
 It's output shape 'broadcasts' depending on context, see below:
 
 ```python
-coefficients = df.select(pl.col("y").least_squares.from_formula("x1 + x2", mode="coefficients")
-                         .alias("coefficients"))
+coefficients = df.select(
+    pl.col("y").least_squares.from_formula("x1 + x2", mode="coefficients").alias("coefficients")
+)
 
-coefficients_group = df.select("group", pl.col("y").least_squares.from_formula("x1 + x2", mode="coefficients").over("group")
-                        .alias("coefficients_group")).unique(maintain_order=True)
+coefficients_group = df.select(
+    "group",
+    pl.col("y")
+    .least_squares.from_formula("x1 + x2", mode="coefficients")
+    .over("group")
+    .alias("coefficients_group"),
+).unique(maintain_order=True)
 
 print(coefficients)
 print(coefficients_group)
@@ -118,8 +138,12 @@ For dynamic models (like `rolling_ols`) or if in a `.over`, `.group_by`, or `.wi
 coefficients will take the shape of the data it is applied on. For example:
 
 ```python
-coefficients = df.with_columns(pl.col("y").least_squares.rls(pl.col("x1"), pl.col("x2"), mode="coefficients")
-                         .over("group").alias("coefficients"))
+coefficients = df.with_columns(
+    pl.col("y")
+    .least_squares.rls(pl.col("x1"), pl.col("x2"), mode="coefficients")
+    .over("group")
+    .alias("coefficients")
+)
 
 print(coefficients.head())
 ```
@@ -142,11 +166,12 @@ For plain OLS/WLS and Ridge models, support has been recently added for producin
 report. It can be used as such:
 
 ```python
-statistics = (df.select(
-   pl.col("y").least_squares.ols(pl.col("x1", "x2"), mode="statistics", add_intercept=True)
-)
-.unnest("statistics")  # results stored in a nested series by default
-.explode(["feature_names", "coefficients", "standard_errors", "t_values", "p_values"])
+statistics = (
+    df.select(
+        pl.col("y").least_squares.ols(pl.col("x1", "x2"), mode="statistics", add_intercept=True)
+    )
+    .unnest("statistics")  # results stored in a nested series by default
+    .explode(["feature_names", "coefficients", "standard_errors", "t_values", "p_values"])
 )
 
 print(statistics)

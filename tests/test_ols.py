@@ -42,13 +42,33 @@ def _make_data(
     if add_missing:
 
         def insert_nulls(val):
-            return None if rng.random() < 0.1 else val
+            return None if rng.random() < 0.1 else float(val)
 
         columns = missing_columns or df.columns
         df = df.with_columns(
             *(pl.col(c).map_elements(insert_nulls, return_dtype=pl.Float64) for c in columns)
         )
     return df
+
+
+@pytest.mark.parametrize("rcond", [1e-6, 1e-12])
+def test_svd_rank_deficient_cutoff(rcond):
+    # Duplicate columns require a minimum-norm solution. The smaller singular
+    # value should survive only the lower cutoff.
+    x = np.array([[1.0, 1.0, 0.0], [0.0, 0.0, 1e-8], [0.0, 0.0, 0.0]])
+    y = np.array([4.0, 3e-8, 0.0])
+    df = pl.DataFrame({"a": x[:, 0], "b": x[:, 1], "c": x[:, 2], "y": y})
+    coefficients = (
+        df.select(
+            pl.col("y").least_squares.ols(
+                "a", "b", "c", mode="coefficients", solve_method="svd", rcond=rcond
+            )
+        )
+        .to_series()
+        .struct.unnest()
+    )
+    expected = np.linalg.lstsq(x, y, rcond=rcond)[0]
+    np.testing.assert_allclose(coefficients.select("a", "b", "c").row(0), expected, atol=1e-10)
 
 
 @pytest.mark.parametrize("solve_method", ("qr", "svd", "chol", "lu", None))
@@ -69,7 +89,7 @@ def test_ols(solve_method: SolveMethod):
         for _ in range(1_000):
             x, y = df.select("x1", "x2").to_numpy(), df.select("y").to_numpy().flatten()
             coef = np.linalg.lstsq(x, y, rcond=None)[0]
-            df = df.with_columns(predictions2=pl.lit(x @ coef).flatten())
+            df = df.with_columns(predictions2=pl.lit(x @ coef))
     assert np.allclose(df["predictions"], df["predictions2"], atol=1.0e-4, rtol=1.0e-4)
 
 
@@ -274,8 +294,7 @@ def test_fit_wide(n_features: int):
     df = _make_data(n_samples=10, n_features=n_features, scale=1.0e-4)
     features = [pl.col(f) for f in df.columns if f.startswith("x")]
     df = df.with_columns(
-        # for p > k: OLS implementation will automatically use LAPACK SVD which should handle
-        # over-determined problems
+        # OLS uses SVD for underdetermined systems.
         pl.col("y").least_squares.ols(*features, mode="coefficients").alias("coef_ols"),
         # p >> k, cholesky of X.T @ X may fail: ridge will gracefully
         # fall back to LU with partial pivoting - which should handle over-determined problems
@@ -635,7 +654,7 @@ def test_recursive_least_squares():
     rng = np.random.default_rng(0)
 
     def insert_nulls(val):
-        return None if rng.random() < 0.1 else val
+        return None if rng.random() < 0.1 else float(val)
 
     df = df.with_columns(
         *(pl.col(c).map_elements(insert_nulls, return_dtype=pl.Float64) for c in df.columns)
@@ -1261,7 +1280,7 @@ def test_predict():
     # compute predictions as a rust expression
     predictions = (
         df_test.lazy()
-        .join(df_coefficients, on="group")
+        .join(df_coefficients, on="group", maintain_order="left")
         .select(
             pl.col("coefficients").least_squares.predict(
                 pl.col("x1"),

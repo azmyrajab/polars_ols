@@ -1,6 +1,6 @@
 # requirements for testing
-maturin
-polars[pandas,pyarrow]
+maturin>=1.12,<2
+polars[pandas,pyarrow]>=2.2,<3
 numpy
 pytest
 statsmodels

@@ -1,7 +1,4 @@
-maturin  # [patchelf]
-polars
+maturin>=1.12,<2
+polars>=2.2,<3
 pre-commit
-black
 ruff
-pytest
-isort
