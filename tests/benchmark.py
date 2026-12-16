@@ -174,7 +174,7 @@ def benchmark_rolling_least_squares(data: pl.DataFrame):
 
 def benchmark_rolling_least_squares_statsmodels(data: pl.DataFrame):
     x = data.select(pl.all().exclude("y")).to_numpy()
-    res = RollingOLS(df["y"].to_numpy(), x, window=252, min_nobs=x.shape[1], expanding=True).fit(
+    res = RollingOLS(data["y"].to_numpy(), x, window=252, min_nobs=x.shape[1], expanding=True).fit(
         params_only=True
     )
     return data.lazy().with_columns(predictions=pl.lit((res.params * x).sum(1))).collect()
@@ -185,10 +185,11 @@ def benchmark_recursive_least_squares_statsmodels(data: pl.DataFrame):
 
     x = data.select(pl.all().exclude("y")).to_numpy()
     res = RecursiveLS(
-        df["y"].to_numpy(),
+        data["y"].to_numpy(),
         x,
     ).fit()
-    return data.lazy().with_columns(predictions=pl.lit((res.params * x).sum(1))).collect()
+    coefficients = res.recursive_coefficients.filtered.T
+    return data.lazy().with_columns(predictions=pl.lit((coefficients * x).sum(1))).collect()
 
 
 def benchmark_multi_target(data: pl.DataFrame):
@@ -209,7 +210,7 @@ def benchmark_multi_target_sklearn(data: pl.DataFrame):
     mdl = LinearRegression(fit_intercept=False)
     mdl.fit(x, y)
     return data.with_columns(
-        pl.lit(mdl.predict(x)).list.to_struct(fields=[f"y{i}" for i in range(y.shape[1])])
+        predictions=pl.lit(mdl.predict(x)).arr.to_struct(fields=data["y"].struct.fields)
     )
 
 
@@ -226,7 +227,9 @@ if __name__ == "__main__":
 
     runner.bench_func("benchmark_least_squares_numpy_svd", benchmark_least_squares_numpy_svd, df)
     runner.bench_func("benchmark_least_squares_numpy_qr", benchmark_least_squares_numpy_qr, df)
-    runner.bench_func("benchmark_multi_target_sklearn", benchmark_multi_target, df_multi_target)
+    runner.bench_func(
+        "benchmark_multi_target_sklearn", benchmark_multi_target_sklearn, df_multi_target
+    )
 
     # runner.bench_func("benchmark_ridge_cholesky", benchmark_ridge, df, "chol")
     # runner.bench_func("benchmark_ridge_svd", benchmark_ridge, df, "svd")

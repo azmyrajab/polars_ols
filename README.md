@@ -22,7 +22,7 @@ Chain least squares formulae like any other expression in polars.
 Installation
 ------------
 
-Version 1.0 requires Python 3.11+ and Polars 2.2 or later in the 2.x series.
+Version 1.x requires Python 3.11+ and Polars 2.2 or later in the 2.x series.
 Use the 0.x releases for older environments. Install `polars-ols[formula]` to use Patsy formulas.
 
 All platforms now use faer for SVD. The benchmark results below predate this change.
@@ -42,7 +42,9 @@ the formula api (patsy syntax). All models support the following general (option
 - `mode` - a literal which determines the type of output produced by the model
 - `null_policy` - a literal which determines how to deal with missing data
 - `add_intercept` - a boolean specifying if an intercept feature should be added to the features
-- `sample_weights` - a column or expression providing non-negative weights applied to the samples
+- `sample_weights` - a column or expression providing finite, non-negative weights.
+  A zero-weight row contributes nothing to the least-squares objective. Predictions
+  still use the original feature values on that row.
 
 Remaining parameters are model specific, for example `alpha` penalty parameter used by regularized least squares models.
 
@@ -162,8 +164,29 @@ shape: (5, 6)
 └───────┴───────┴───────┴───────┴─────────┴─────────────────────┘
 ```
 
-For plain OLS/WLS and Ridge models, support has been recently added for producing a simple statistical significance
-report. It can be used as such:
+For OLS, WLS and Ridge, use `mode="statistics"` to get fit metrics and coefficient statistics.
+
+For unconstrained Ridge, `add_intercept=True` now leaves the automatically added
+intercept unpenalized, including in formulas, weighted fits, multi-target fits
+and rolling windows. To reproduce the previous behavior, pass
+`penalize_intercept=True` to `.ridge()` or set it in `OLSKwargs` or
+`RollingKwargs`. Explicit feature columns, including a manually supplied
+constant, still receive the penalty. Lasso, elastic net and constrained fits
+retain their existing behavior.
+
+For Ridge, the residual degrees of freedom are `n - tr(H)`, where
+`H = X A Xᵀ` and `A = (XᵀX + αP)⁻¹`. The diagonal penalty matrix `P` has ones for penalized
+features and zero for an unpenalized intercept. The estimated coefficient covariance is
+`(RSS / (n - tr(H))) A XᵀX A`. For weighted fits, these expressions use the
+weight-scaled design and response. Ridge t-values and p-values are approximate
+because regularization biases the estimates.
+
+In grouped regressions, a group with a constant response gets `NaN` for R² and
+coefficient inference (standard errors, t-values and p-values). Rank-deficient
+OLS and WLS fits return minimum-norm coefficients. Their inference fields are
+`NaN`, as are those of fits with no residual degrees of freedom. Groups with no
+rows left after filtering get `NaN` for all numeric results. Other groups are
+evaluated normally.
 
 ```python
 statistics = (
@@ -225,6 +248,15 @@ however, if left unspecified the package will choose a reasonable default depend
 
 For example, if you know you are dealing with highly collinear data, with unregularized OLS model, you may want to
 explicitly set `solve_method="svd"` so that the minimum norm solution is obtained.
+OLS also falls back to SVD when QR, Cholesky or LU detects a singular design.
+
+For rolling fits, `null_policy="drop_window"` counts valid observations inside the
+current fixed window. With `null_policy="drop"`, the window contains the most
+recent valid observations. Coefficients remain null until `min_periods` is met,
+then carry forward if a later window has too few valid rows.
+
+Recursive fits accept a scalar `initial_state_mean` for all coefficients or a list
+with one entry per feature, including the intercept last when added automatically.
 
 Benchmark
 ------------

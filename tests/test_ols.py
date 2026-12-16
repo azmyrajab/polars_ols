@@ -5,6 +5,7 @@ import polars as pl
 import polars.selectors as cs
 import pytest
 import statsmodels.formula.api as smf
+from scipy.stats import t as student_t
 from sklearn.linear_model import ElasticNet, Ridge
 from statsmodels.regression.rolling import RollingOLS
 
@@ -1429,32 +1430,178 @@ def test_least_squares_statistics_weighted(constant_weights: bool, null_policy: 
         assert compute_statistics(pl.lit(3.0))["r2"].item() == pytest.approx(r2_unweighted)
 
 
-# TODO(azmy): this test (zeros) fails due to inversion using cholesky; use robust inversion
-# def test_least_squares_statistics_fit_fails():
-#     with pl.Config(verbose=True):
-#         df = _make_data()
-#         statistics = df.with_columns(pl.lit(0.0).alias("x0")).select(
-#             pl.col("y").least_squares.ols(cs.starts_with("x"), mode="statistics",
-#             add_intercept=True)
-#         )
-#         statistics = statistics.unnest("statistics")
-#
-#         assert np.isnan(statistics["r2"].item())
-#         assert np.isnan(statistics["mse"].item())
-#
-#         df_stats = (
-#             statistics.explode(
-#                 ["feature_names", "coefficients", "standard_errors", "t_values", "p_values"]
-#             )
-#             .to_pandas()
-#             .set_index("feature_names")
-#             .rename(index={"const": "Intercept"})
-#         )
-#
-#         assert np.all(~np.isfinite(df_stats["coefficients"]))
-#         assert np.all(~np.isfinite(df_stats["standard_errors"]))
-#         assert np.all(~np.isfinite(df_stats["t_values"]))
-#         assert np.all(~np.isfinite(df_stats["p_values"]))
+@pytest.mark.parametrize("method", [None, "svd", "lu", "chol"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_ridge_intercept(method, weighted):
+    rng = np.random.default_rng(2)
+    x = rng.normal(size=200)
+    y = 50 + 2 * x + rng.normal(size=200)
+    w = rng.uniform(0.1, 3, len(y)) if weighted else None
+    df = pl.DataFrame({"x": x, "y": y, "w": w if weighted else 1.0})
+    model = Ridge(alpha=100).fit(x[:, None], y, sample_weight=w)
+    kwargs = {
+        "alpha": 100,
+        "add_intercept": True,
+        "solve_method": method,
+        "sample_weights": pl.col("w") if weighted else None,
+    }
+    ridge = pl.col("y").least_squares.ridge
+    beta = df.select(ridge("x", mode="coefficients", **kwargs)).item()
+    np.testing.assert_allclose([beta["x"], beta["const"]], [model.coef_[0], model.intercept_])
+    np.testing.assert_allclose(
+        df.select(ridge("x", **kwargs)).to_series(), model.predict(x[:, None])
+    )
+    stats = df.select(ridge("x", mode="statistics", **kwargs)).item()
+    np.testing.assert_allclose(stats["coefficients"], [model.coef_[0], model.intercept_])
+
+
+def test_ridge_intercept_compatibility():
+    df = _make_data(n_samples=20).with_columns(pl.col("y") + 50, const=pl.lit(1.0))
+    x, y = df.select("x1", "const").to_numpy(), df["y"].to_numpy()
+    penalized = Ridge(alpha=10, fit_intercept=False).fit(x, y).predict(x)
+    unpenalized = Ridge(alpha=10).fit(x[:, :1], y).predict(x[:, :1])
+    ls = pl.col("y").least_squares
+    for expr in (
+        ls.ridge("x1", "const", alpha=10),
+        ls.ridge("x1", "const", alpha=10, add_intercept=True),
+        ls.ols("x1", alpha=10, add_intercept=True, penalize_intercept=True),
+    ):
+        np.testing.assert_allclose(df.select(expr).to_series(), penalized)
+    np.testing.assert_allclose(df.select(ls.from_formula("x1", alpha=10)).to_series(), unpenalized)
+
+
+def test_multi_target_weighted_ridge_intercept():
+    df = _make_data(n_samples=30).with_columns(y2=50 - pl.col("y"), w=pl.col("x1").abs() + 1)
+    result = df.select(
+        compute_multi_target_least_squares(
+            pl.struct("y", "y2"),
+            "x1",
+            "x2",
+            add_intercept=True,
+            sample_weights="w",
+            ols_kwargs=OLSKwargs(alpha=20),
+        ).alias("fit")
+    ).unnest("fit")
+    x = df.select("x1", "x2").to_numpy()
+    expected = Ridge(alpha=20).fit(
+        x, df.select("y", "y2").to_numpy(), sample_weight=df["w"].to_numpy()
+    )
+    np.testing.assert_allclose(result.to_numpy(), expected.predict(x))
+
+
+@pytest.mark.parametrize("woodbury", [True, False])
+def test_rolling_ridge_intercept(woodbury):
+    df = _make_data(n_samples=20).with_columns(pl.col("y") + 50)
+    x, y = df.select("x1", "x2").to_numpy(), df["y"].to_numpy()
+    kwargs = {
+        "window_size": 8,
+        "min_periods": 8,
+        "add_intercept": True,
+        "alpha": 10,
+        "use_woodbury": woodbury,
+    }
+    rolling = pl.col("y").least_squares.rolling_ols
+    result = df.select(rolling("x1", "x2", **kwargs)).to_series()
+    residuals = df.select(
+        rolling("x1", "x2", mode="window_residuals", null_policy="ignore", **kwargs)
+    ).to_series()
+    for end in range(8, len(df) + 1):
+        window = slice(end - 8, end)
+        pred = Ridge(alpha=10).fit(x[window], y[window]).predict(x[window])
+        assert result[end - 1] == pytest.approx(pred[-1])
+        np.testing.assert_allclose(residuals[end - 1], y[window] - pred)
+
+
+@pytest.mark.parametrize("scale,alpha", [(1.0, 1e-6), (1e-3, 1e-6), (1.0, 100.0)])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("penalize", [False, True])
+def test_ridge_statistics(scale, alpha, weighted, penalize):
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=100)
+    y = 2 * x + rng.normal(size=100) * 0.1
+    w = rng.uniform(0.1, 2, size=100) if weighted else np.ones(100)
+    df = pl.DataFrame({"x": scale * x, "y": y, "w": w})
+    stats = df.select(
+        pl.col("y").least_squares.ols(
+            "x",
+            add_intercept=True,
+            alpha=alpha,
+            penalize_intercept=penalize,
+            mode="statistics",
+            sample_weights=pl.col("w") if weighted else None,
+        )
+    ).item()
+
+    design = np.column_stack([scale * x, np.ones(len(x))]) * np.sqrt(w[:, None])
+    target = y * np.sqrt(w)
+    gram = design.T @ design
+    inverse = np.linalg.inv(gram + alpha * np.diag([1.0, float(penalize)]))
+    beta = inverse @ design.T @ target
+    dof = len(x) - np.trace(inverse @ gram)
+    variance = np.sum((target - design @ beta) ** 2) / dof
+    se = np.sqrt(variance * np.diag(inverse @ gram @ inverse))
+    np.testing.assert_allclose(stats["coefficients"], beta)
+    np.testing.assert_allclose(stats["standard_errors"], se)
+    np.testing.assert_allclose(stats["t_values"], beta / se)
+    np.testing.assert_allclose(stats["p_values"], 2 * student_t.sf(abs(beta / se), dof))
+
+
+@pytest.mark.parametrize("window", [False, True])
+def test_statistics_degenerate_groups(window):
+    df = pl.DataFrame(
+        {
+            "group": ["valid"] * 4 + ["singular"] * 3 + ["zero"] * 3 + ["square"] * 2 + ["wide"],
+            "x": [1.0, 2.0, 3.0, 4.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0, 1.0, 2.0, 1.0],
+            "y": [1.0, 3.0, 2.0, 5.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0],
+        }
+    )
+    expr = pl.col("y").least_squares.ols("x", add_intercept=True, mode="statistics")
+    if window:
+        result = df.select("group", expr.over("group"))
+    else:
+        result = df.group_by("group").agg(expr)
+    for group, stats in result.iter_rows():
+        sample = df.filter(pl.col("group") == group)
+        design = np.column_stack([sample["x"], np.ones(len(sample))])
+        expected = np.linalg.lstsq(design, sample["y"].to_numpy(), rcond=None)[0]
+        np.testing.assert_allclose(stats["coefficients"], expected, atol=1e-12)
+        if group == "valid":
+            fit = smf.ols("y ~ x", data=sample).fit()
+            np.testing.assert_allclose(stats["standard_errors"], fit.bse[["x", "Intercept"]])
+        else:
+            assert np.isnan(stats["p_values"]).all()
+            assert np.isnan(stats["t_values"]).all()
+            if group == "zero":
+                assert np.isnan(stats["r2"])
+                assert stats["mse"] == 0
+            else:
+                assert np.isnan(stats["standard_errors"]).all()
+
+
+@pytest.mark.parametrize("weighted", [True, False])
+@pytest.mark.parametrize("value", [0.1, None])
+def test_statistics_constant_or_empty(value, weighted):
+    df = pl.DataFrame(
+        {"x": [1.0, 2.0, 3.0], "y": [value] * 3, "w": [1.0, 2.0, 3.0]},
+        schema_overrides={"y": pl.Float64},
+    )
+    stats = df.select(
+        pl.col("y").least_squares.ols(
+            "x",
+            mode="statistics",
+            add_intercept=True,
+            null_policy="drop",
+            sample_weights=pl.col("w") if weighted else None,
+        )
+    ).item()
+    assert np.isnan(stats["r2"])
+    for field in ("standard_errors", "t_values", "p_values"):
+        assert np.isnan(stats[field]).all()
+    if value is None:
+        assert np.isnan(stats["coefficients"]).all()
+        assert np.isnan(stats["mse"])
+    else:
+        np.testing.assert_allclose(stats["coefficients"], [0.0, value], atol=1e-12)
 
 
 def test_predict_formula():
