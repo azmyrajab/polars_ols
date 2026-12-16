@@ -13,9 +13,6 @@ use ndarray::{
     OwnedRepr,
 };
 
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
-use ndarray_linalg::LeastSquaresSvd;
-
 /// Invert square matrix input using either Cholesky or LU decomposition
 pub fn inv(array: &Array2<f64>, use_cholesky: bool) -> Array2<f64> {
     let m = array.view().into_faer();
@@ -127,7 +124,7 @@ where
             .into_faer()
     };
 
-    let is_multi_target = y_faer.ncols() > 1;
+    let is_multi_target = y.ndim() == 2;
 
     // compute SVD and extract u, s, vt
     let svd = x_faer.thin_svd();
@@ -142,10 +139,17 @@ where
     // set singular values less than or equal to ``rcond * largest_singular_value`` to zero.
     let cutoff =
         rcond.unwrap_or(f64::EPSILON * max(x_faer.ncols(), x_faer.nrows()) as f64) * max_value;
-    let s = s.map(|v| if v < &cutoff { 0. } else { *v });
+    let d = s.mapv(|v| {
+        if v <= cutoff || v == 0.0 {
+            0.0
+        } else if alpha == 0.0 {
+            v.recip()
+        } else {
+            v / (v * v + alpha)
+        }
+    });
 
     let binding = u.transpose() * y_faer;
-    let d = &s / (&s * &s + alpha);
 
     if is_multi_target {
         let u_t_y = binding.as_ref().into_ndarray().to_owned();
@@ -167,27 +171,11 @@ where
     }
 }
 
-#[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos")))]
 fn solve_ols_svd<D>(y: &Array<f64, D>, x: &Array2<f64>, rcond: Option<f64>) -> Array<f64, D>
 where
     D: Dimension,
 {
-    // fallback SVD solver for platforms which don't (easily) support LAPACK solver
-    solve_ridge_svd(y, x, 1.0e-64, rcond) // near zero ridge penalty
-}
-
-/// Solves least-squares regression using divide and conquer SVD. Thin wrapper to LAPACK: DGESLD.
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
-#[allow(unused_variables)]
-#[inline]
-fn solve_ols_svd<D>(y: &Array<f64, D>, x: &Array2<f64>, rcond: Option<f64>) -> Array<f64, D>
-where
-    D: Dimension,
-    ArrayBase<OwnedRepr<f64>, Dim<[usize; 2]>>: LeastSquaresSvd<OwnedRepr<f64>, f64, D>,
-{
-    x.least_squares(y)
-        .expect("Failed to compute LAPACK SVD solution!")
-        .solution
+    solve_ridge_svd(y, x, 0.0, rcond)
 }
 
 /// Solves least-squares regression using QR decomposition w/ pivoting.
@@ -205,7 +193,7 @@ fn solve_ols_qr(y: &Array1<f64>, x: &Array2<f64>) -> Array1<f64> {
 }
 
 #[allow(clippy::too_long_first_doc_paragraph)]
-/// Solves an ordinary least squares problem using either QR (faer) or LAPACK SVD
+/// Solves an ordinary least squares problem using QR or SVD
 /// Inputs: features (2d ndarray), targets (1d ndarray), and an optional enum denoting solve method
 /// Outputs: 1-d OLS coefficients
 pub fn solve_ols(
@@ -555,12 +543,12 @@ impl RecursiveLeastSquares {
 /// * `y` - A reference to a one-dimensional array containing the target values.
 /// * `x` - A reference to a two-dimensional array containing the input features.
 /// * `half_life` - An optional parameter representing the half-life of forgetting past information
-///                 in the Recursive Least Squares algorithm. A smaller half-life places more
-///                 weight on recent samples.
+///   in the Recursive Least Squares algorithm. A smaller half-life places more
+///   weight on recent samples.
 /// * `initial_state_covariance` - An optional parameter representing the initial covariance
-///                                 matrix of the state estimation. Default value is 10.0.
+///   matrix of the state estimation. Default value is 10.0.
 /// * `initial_state_mean` - An optional parameter representing the initial mean vector of the
-///                           state estimation. If not provided, it is initialized to zeros.
+///   state estimation. If not provided, it is initialized to zeros.
 /// * `is_valid` - A slice of booleans indicating if each sample is valid.
 ///
 /// # Returns
@@ -837,9 +825,9 @@ impl RollingOLSState {
 /// * `x` - A reference to a 2-dimensional array representing the independent variables.
 /// * `window_size` - The size of the rolling window.
 /// * `min_periods` - An optional parameter specifying the minimum number of periods
-///                   required to calculate coefficients. If not provided, it defaults to 1.
+///   required to calculate coefficients. If not provided, it defaults to 1.
 /// * `use_woodbury` - An optional parameter specifying whether to use Woodbury matrix identity
-///                    which propagates inv(XTX) directly. If not provided, it defaults to `false`.
+///   which propagates inv(XTX) directly. If not provided, it defaults to `false`.
 /// * `alpha` - An optional L2 regularization parameter. Defaults to 0.
 /// * `null_policy` - Specifies which null policy to implement. Defaults upstream to "drop".
 /// * `is_valid` - A slice of booleans indicating if each sample is valid.

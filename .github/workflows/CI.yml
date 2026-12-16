@@ -22,242 +22,153 @@ env:
   RUSTFLAGS: "-Dwarnings"
 
 jobs:
-  linux_tests:
+  checks:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        target: [x86_64]
-        python-version: ["3.10", "3.11"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Set up nightly Rust
-        run: |
-          rustup toolchain install nightly --component rustfmt --component clippy
-          rustup default nightly
-          rustup show
-      - uses: mozilla-actions/sccache-action@v0.0.3
-      - run: make venv
-      - run: make pre-commit
-      - run: make install
-      - run: make test
+          python-version: '3.11'
+      - run: python -m pip install pre-commit
+      - run: pre-commit run --all-files
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-features
+      - run: cargo test --locked
 
-  macos_tests:
-    runs-on: macos-latest
+  wheel_tests:
+    needs: [linux, macos, windows]
     strategy:
+      fail-fast: false
       matrix:
-        target: [x86_64]
-        python-version: ["3.11"]
+        include:
+          - os: ubuntu-latest
+            artifact: linux-x86_64
+            python: '3.11'
+            polars: 'polars==2.2.0'
+          - os: ubuntu-latest
+            artifact: linux-x86_64
+            python: '3.14'
+          - os: macos-latest
+            artifact: macos-aarch64
+            python: '3.11'
+          - os: windows-latest
+            artifact: windows-x64
+            python: '3.11'
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Set up nightly Rust
-        run: |
-          rustup toolchain install nightly --component rustfmt --component clippy
-          rustup default nightly
-          rustup show
-      - uses: mozilla-actions/sccache-action@v0.0.3
-      - run: make venv
-      - run: make pre-commit
-      - run: make install
-      - run: make test
-
-  linux_min_version_tests:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        target: [x86_64]
-        python-version: ["3.8"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v4
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Set up nightly Rust
-        run: |
-          rustup toolchain install nightly --component rustfmt --component clippy
-          rustup default nightly
-          rustup show
-      - uses: mozilla-actions/sccache-action@v0.0.3
-      - run: make venv
-      - run: venv/bin/python -m pip install polars==0.20.16  # min supported version
-      - run: make install
-      - run: make test
-
-  linux_benchmark:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        target: [x86_64]
-        python-version: ["3.11"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v4
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Set up nightly Rust
-        run: |
-          rustup toolchain install nightly --component rustfmt --component clippy
-          rustup default nightly
-          rustup show
-      - uses: mozilla-actions/sccache-action@v0.0.3
-      - run: make venv
-      - run: make install-release
-      - run: make benchmark
-
-  macos_benchmark:
-    runs-on: macos-latest
-    strategy:
-      matrix:
-        target: [x86_64]
-        python-version: ["3.11"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v4
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Set up nightly Rust
-        run: |
-          rustup toolchain install nightly --component rustfmt --component clippy
-          rustup default nightly
-          rustup show
-      - uses: mozilla-actions/sccache-action@v0.0.3
-      - run: make venv
-      - run: make install-release
-      - run: make benchmark
+          name: dist-${{ matrix.artifact }}
+          path: dist
+      - shell: bash
+        run: python -m pip install dist/*.whl -r tests/requirements-test.txt ${{ matrix.polars }}
+      - run: python -I -m pytest --import-mode=importlib tests
+      - if: runner.os != 'Windows' && matrix.python == '3.11'
+        run: python -I tests/benchmark.py --quiet --rigorous
 
   linux:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        target: [x86_64, x86, aarch64, armv7]
+        target: [x86_64, aarch64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
-      - name: Set up nightly Rust
-        run: |
-          rustup toolchain install nightly --component rustfmt --component clippy
-          rustup default nightly
-          rustup show
-      - name: Set up Spack
-        uses: spack/setup-spack@v2
-        with:
-          ref: develop
-          buildcache: true
-          color: true
-          path: spack
+          python-version: '3.11'
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --find-interpreter
+          args: --locked --release --out dist -i python3.11
           sccache: 'true'
           manylinux: auto
       - name: Upload wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: wheels
+          name: dist-linux-${{ matrix.target }}
           path: dist
 
   windows:
     runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix:
-        target: [x64, x86]
+        target: [x64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
+          python-version: '3.11'
           architecture: ${{ matrix.target }}
-      - name: Set up nightly Rust
-        shell: bash
-        run: |
-          rustup toolchain install nightly --component rustfmt --component clippy
-          rustup default nightly
-          rustup show
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --find-interpreter
+          args: --locked --release --out dist -i python
           sccache: 'true'
       - name: Upload wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: wheels
+          name: dist-windows-${{ matrix.target }}
           path: dist
 
   macos:
     runs-on: macos-latest
     strategy:
+      fail-fast: false
       matrix:
         target: [x86_64, aarch64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
-      - name: Set up nightly Rust
-        run: |
-          rustup toolchain install nightly --component rustfmt --component clippy
-          rustup default nightly
-          rustup show
+          python-version: '3.11'
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --find-interpreter
+          args: --locked --release --out dist -i python
           sccache: 'true'
       - name: Upload wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: wheels
+          name: dist-macos-${{ matrix.target }}
           path: dist
 
   sdist:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up nightly Rust
-        run: |
-          rustup toolchain install nightly --component rustfmt --component clippy
-          rustup default nightly
-          rustup show
+      - uses: actions/checkout@v7
       - name: Build sdist
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
           args: --out dist
       - name: Upload sdist
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: wheels
+          name: dist-sdist
           path: dist
 
   release:
     name: Release
     if: "startsWith(github.ref, 'refs/tags/')"
-    needs: [windows, linux, macos, sdist]
+    needs: [checks, wheel_tests, sdist]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          name: wheels
-      - name: Set up nightly Rust
-        run: |
-          rustup toolchain install nightly --component rustfmt --component clippy
-          rustup default nightly
-          rustup show
+          pattern: dist-*
+          merge-multiple: true
       - name: Publish to PyPI
         uses: PyO3/maturin-action@v1
         with:

@@ -1,22 +1,21 @@
 [build-system]
-requires = ["maturin>=1.0,<2.0", "polars>=0.20.6"]
+requires = ["maturin>=1.12,<2"]
 build-backend = "maturin"
 
 [project]
 name = "polars-ols"
-version = "0.4.1"
+dynamic = ["version"]
 description = "Polars Least Squares Extension"
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 classifiers = [
   "Programming Language :: Rust",
   "Programming Language :: Python :: Implementation :: CPython",
-  "Programming Language :: Python :: Implementation :: PyPy",
 ]
 authors = [
   {name = "Azmy Rajab", email = "azmy.rajab@gmail.com"}
 ]
 dependencies = [
-  "polars >= 0.20.16",
+  "polars>=2.2,<3",
 ]
 keywords = ["polars-extension", "linear-regression"]
 readme = "README.md"
@@ -27,17 +26,23 @@ license = { file = "LICENSE" }
 module-name = "polars_ols._polars_ols"
 
 [project.optional-dependencies]
+formula = ["patsy"]
 dev = [
   "numpy",
   "pytest >= 7.4.1",
   "pre-commit",
   "statsmodels",
+  "scikit-learn",
+  "pyarrow",
+  "ruff",
+  "maturin>=1.12,<2",
+  "pyperf",
 ]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
-fix = true
+fix = false
 lint.unfixable = []
 lint.select = [
   # pyflakes
@@ -85,33 +90,3 @@ lint.ignore = [
   "RUF022",
 ]
 lint.pylint.max-args = 9
-
-[tool.black]
-target-version = ["py38", "py39", "py310", "py311"]
-line-length = 100
-include = '\.pyi?$' # All Python files
-exclude = '''
-(
-    asv_bench/env
-  | \.egg
-  | \.git
-  | \.hg
-  | \.mypy_cache
-  | \.nox
-  | \.tox
-  | \.venv
-  | _build
-  | buck-out
-  | build
-  | dist
-  | setup.py
-)
-'''
-
-[tool.isort]
-profile = "black"
-
-[tool.flake8]
-max-line-length = 130
-exclude = [".git", "__pycache__", "dist"]
-max-complexity = 10

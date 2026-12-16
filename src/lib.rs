@@ -1,10 +1,6 @@
 extern crate core;
 
-use pyo3::types::PyModule;
-use pyo3::{pymodule, PyResult, Python};
-
-#[cfg(target_os = "linux")]
-use jemallocator::Jemalloc;
+use pyo3::prelude::*;
 
 mod expressions;
 pub mod least_squares;
@@ -27,18 +23,18 @@ mod tests {
     fn make_data(null_policy: Option<NullPolicy>) -> (Array1<f64>, Array2<f64>) {
         let null_policy = null_policy.unwrap_or(NullPolicy::Ignore);
         let x1 = Series::from_vec(
-            "x1",
+            "x1".into(),
             Array::random(10_000, Normal::new(0., 1.).unwrap()).to_vec(),
         )
         .cast(&Float64)
         .unwrap();
         let x2 = Series::from_vec(
-            "x2",
+            "x2".into(),
             Array::random(10_000, Normal::new(0., 1.).unwrap()).to_vec(),
         )
         .cast(&Float64)
         .unwrap();
-        let y = (&x1 + &x2).with_name("y");
+        let y = (&x1 + &x2).unwrap().with_name("y".into());
 
         convert_polars_to_ndarray(&[y.clone(), x1, x2], &null_policy, None)
     }
@@ -47,7 +43,7 @@ mod tests {
     where
         S1: ndarray::Data<Elem = f64>,
         S2: ndarray::Data<Elem = f64>,
-        D: Dimension,
+        D: ndarray::Dimension,
     {
         assert_eq!(
             left.shape(),
@@ -193,13 +189,9 @@ mod tests {
     }
 }
 
-#[global_allocator]
-#[cfg(target_os = "linux")]
-static ALLOC: Jemalloc = Jemalloc;
-
 #[pymodule]
 #[pyo3(name = "_polars_ols")]
-fn _internal(_py: Python, m: &PyModule) -> PyResult<()> {
+fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

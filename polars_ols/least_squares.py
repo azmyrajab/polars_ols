@@ -521,7 +521,7 @@ def predict(
         if any(f.meta.output_name == "const" for f in features):
             logger.warning("feature named 'const' already detected, assuming it is the intercept")
         else:
-            features += (pl.lit(1.0).alias("const"),)
+            features += (pl.repeat(1.0, pl.len()).alias("const"),)
     return register_plugin_function(
         plugin_path=Path(__file__).parent,
         function_name="predict",
