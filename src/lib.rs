@@ -130,6 +130,7 @@ mod tests {
             Some(100usize),
             Some(false),
             None,
+            false,
             &is_valid,
             NullPolicy::DropWindow,
         );

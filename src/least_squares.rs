@@ -61,7 +61,7 @@ impl FromStr for SolveMethod {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NullPolicy {
     Zero,
     Drop,
@@ -85,6 +85,78 @@ impl FromStr for NullPolicy {
             _ => Err(()),
         }
     }
+}
+
+/// Project the weighted design off the final, automatically added intercept.
+/// Its entries are sqrt(weight), or one for ordinary Ridge. Keep a zero
+/// column as a placeholder so the coefficient layout stays unchanged.
+pub(crate) struct CenteredRidge<'a> {
+    pub x: Array2<f64>,
+    pub means: Array1<f64>,
+    pub weight_sum: f64,
+    intercept: ArrayView1<'a, f64>,
+}
+
+impl<'a> CenteredRidge<'a> {
+    pub fn new(x: &'a Array2<f64>) -> Self {
+        let last = x.ncols() - 1;
+        let intercept = x.column(last);
+        let weight_sum = intercept.dot(&intercept);
+        // With zero total weight there is no identifiable intercept. Keep
+        // the design finite and mark the intercept undefined on restoration.
+        let means = if weight_sum == 0.0 {
+            Array1::zeros(x.ncols())
+        } else {
+            intercept.dot(x) / weight_sum
+        };
+        let mut centered = x.clone();
+        for (mut column, mean) in centered.columns_mut().into_iter().zip(&means) {
+            column.scaled_add(-mean, &intercept);
+        }
+        centered.column_mut(last).fill(0.0);
+        Self {
+            x: centered,
+            means,
+            weight_sum,
+            intercept,
+        }
+    }
+
+    pub fn center(&self, y: ArrayView1<f64>) -> (Array1<f64>, f64) {
+        if self.weight_sum == 0.0 {
+            return (y.to_owned(), f64::NAN);
+        }
+        let mean = self.intercept.dot(&y) / self.weight_sum;
+        (&y - &(&self.intercept * mean), mean)
+    }
+
+    pub fn restore(&self, mut beta: ndarray::ArrayViewMut1<f64>, mean: f64) {
+        let last = beta.len() - 1;
+        beta[last] = 0.0;
+        beta[last] = mean - self.means.dot(&beta);
+    }
+}
+
+/// Diagonal of the regularized pseudoinverse in the singular vector basis.
+pub(crate) fn svd_factors(
+    s: &Array1<f64>,
+    max_dim: usize,
+    alpha: f64,
+    rcond: Option<f64>,
+) -> Array1<f64> {
+    let max_value = s.iter().skip(1).copied().fold(s[0], f64::max);
+
+    // set singular values less than or equal to ``rcond * largest_singular_value`` to zero.
+    let cutoff = rcond.unwrap_or(f64::EPSILON * max_dim as f64) * max_value;
+    s.mapv(|v| {
+        if v <= cutoff || v == 0.0 {
+            0.0
+        } else if alpha == 0.0 {
+            v.recip()
+        } else {
+            v / (v * v + alpha)
+        }
+    })
 }
 
 /// Solves ridge regression using Singular Value Decomposition (SVD).
@@ -134,20 +206,7 @@ where
 
     // convert s into ndarray
     let s: Array1<f64> = s.as_2d().into_ndarray().slice(s![.., 0]).into_owned();
-    let max_value = s.iter().skip(1).copied().fold(s[0], f64::max);
-
-    // set singular values less than or equal to ``rcond * largest_singular_value`` to zero.
-    let cutoff =
-        rcond.unwrap_or(f64::EPSILON * max(x_faer.ncols(), x_faer.nrows()) as f64) * max_value;
-    let d = s.mapv(|v| {
-        if v <= cutoff || v == 0.0 {
-            0.0
-        } else if alpha == 0.0 {
-            v.recip()
-        } else {
-            v / (v * v + alpha)
-        }
-    });
+    let d = svd_factors(&s, max(x.ncols(), x.nrows()), alpha, rcond);
 
     let binding = u.transpose() * y_faer;
 
@@ -184,7 +243,16 @@ fn solve_ols_qr(y: &Array1<f64>, x: &Array2<f64>) -> Array1<f64> {
     // compute least squares solution via QR
     let x_faer = x.view().into_faer();
     let y_faer = y.slice(s![.., NewAxis]).into_faer();
-    let coefficients = x_faer.col_piv_qr().solve_lstsq(&y_faer);
+    if x.nrows() < x.ncols() {
+        return solve_ols_svd(y, x, None);
+    }
+    let qr = x_faer.col_piv_qr();
+    let r = qr.compute_thin_r();
+    let cutoff = f64::EPSILON * x.nrows() as f64 * r.read(0, 0).abs();
+    if r.read(x.ncols() - 1, x.ncols() - 1).abs() <= cutoff {
+        return solve_ols_svd(y, x, None);
+    }
+    let coefficients = qr.solve_lstsq(&y_faer);
     coefficients
         .as_ref()
         .into_ndarray()
@@ -247,81 +315,33 @@ pub fn solve_multi_target(
     }
 }
 
-/// Solves least-squares regression using LU with partial pivoting
-#[inline]
-fn solve_ols_lu(y: &Array1<f64>, x: &Array2<f64>) -> Array1<f64> {
-    let x_faer = x.view().into_faer();
-    x_faer
-        .partial_piv_lu()
-        .solve(&y.slice(s![.., NewAxis]).into_faer())
-        .as_ref()
-        .into_ndarray()
-        .slice(s![.., 0])
-        .into_owned()
-}
-
-/// Solves the normal equations: (X^T X) coefficients = X^T Y
-#[inline]
+/// Reject singular normal equations, including pivots that are only positive
+/// because of roundoff. The caller can then choose the appropriate SVD fallback.
 fn solve_normal_equations(
-    xtx: &Array2<f64>,
-    xty: &Array1<f64>,
-    solve_method: Option<SolveMethod>,
-    fallback_solve_method: Option<SolveMethod>,
-) -> Array1<f64> {
-    // Attempt to solve via Cholesky decomposition by default
-    let solve_method = solve_method.unwrap_or(SolveMethod::Cholesky);
-
-    match solve_method {
-        SolveMethod::Cholesky => {
-            let xtx_faer = xtx.view().into_faer();
-            match xtx_faer.cholesky(Side::Lower) {
-                Ok(cholesky) => {
-                    // Cholesky decomposition successful
-                    cholesky
-                        .solve(&xty.slice(s![.., NewAxis]).into_faer())
-                        .as_ref()
-                        .into_ndarray()
-                        .slice(s![.., 0])
-                        .into_owned()
-                }
-                Err(_) => {
-                    // Cholesky decomposition failed, fallback to SVD
-                    let fallback_solve_method = fallback_solve_method.unwrap_or(SolveMethod::SVD);
-
-                    match fallback_solve_method {
-                        SolveMethod::SVD => {
-                            #[cfg(debug_assertions)]
-                            println!("Cholesky decomposition failed, falling back to SVD");
-                            solve_ols_svd(xty, xtx, None)
-                        }
-                        SolveMethod::LU => {
-                            #[cfg(debug_assertions)]
-                            println!(
-                                "Cholesky decomposition failed, \
-                            falling back to LU w/ pivoting"
-                            );
-                            solve_ols_lu(xty, xtx)
-                        }
-                        SolveMethod::QR => {
-                            #[cfg(debug_assertions)]
-                            println!("Cholesky decomposition failed, falling back to QR");
-                            solve_ols_qr(xty, xtx)
-                        }
-                        _ => panic!(
-                            "unsupported fallback solve method: {:?}",
-                            fallback_solve_method
-                        ),
-                    }
-                }
-            }
+    gram: &Array2<f64>,
+    rhs: &Array1<f64>,
+    method: Option<SolveMethod>,
+) -> Option<Array1<f64>> {
+    let matrix = gram.view().into_faer();
+    let rhs = rhs.slice(s![.., NewAxis]).into_faer();
+    let eps = f64::EPSILON * gram.nrows() as f64;
+    let solution = if method == Some(SolveMethod::LU) {
+        let lu = matrix.partial_piv_lu();
+        let upper = lu.compute_u();
+        if (0..gram.nrows()).any(|i| upper.read(i, i).abs() <= eps * gram[(i, i)].abs()) {
+            return None;
         }
-        SolveMethod::LU => {
-            // LU with partial pivoting
-            solve_ols_lu(xty, xtx)
+        lu.solve(&rhs)
+    } else {
+        let chol = matrix.cholesky(Side::Lower).ok()?;
+        let lower = chol.compute_l();
+        if (0..gram.nrows()).any(|i| lower.read(i, i).powi(2) <= eps * gram[(i, i)].abs()) {
+            return None;
         }
-        SolveMethod::QR | SolveMethod::SVD => solve_ols(xty, xtx, Some(solve_method), None),
-        _ => panic!("Unsupported solve_method for solving normal equations!"),
-    }
+        chol.solve(&rhs)
+    };
+    let beta = solution.as_ref().into_ndarray().column(0).to_owned();
+    beta.iter().all(|v| v.is_finite()).then_some(beta)
 }
 
 /// Solves a ridge regression problem of the form: ||y - x B|| + alpha * ||B||
@@ -342,13 +362,8 @@ pub fn solve_ridge(
             let x_t_y = x_t.dot(y);
             let eye = Array::eye(x_t_x.shape()[0]);
             let ridge_matrix = &x_t_x + &eye * alpha;
-            // use cholesky if specifically chosen, and otherwise LU.
-            solve_normal_equations(
-                &ridge_matrix,
-                &x_t_y,
-                solve_method,
-                Some(SolveMethod::LU), // if cholesky fails fallback to LU
-            )
+            solve_normal_equations(&ridge_matrix, &x_t_y, solve_method)
+                .unwrap_or_else(|| solve_ridge_svd(y, x, alpha, rcond))
         }
         Some(SolveMethod::SVD) => solve_ridge_svd(y, x, alpha, rcond),
         _ => panic!(
@@ -374,14 +389,14 @@ fn soft_threshold(x: &f64, alpha: f64, positive: bool) -> f64 {
 pub fn solve_elastic_net(
     y: &Array1<f64>,
     x: &Array2<f64>,
-    alpha: f64,            // strictly positive regularization parameter
+    alpha: f64,            // non-negative regularization parameter
     l1_ratio: Option<f64>, // scalar strictly between 0 (full ridge) and 1 (full lasso)
     max_iter: Option<usize>,
     tol: Option<f64>,       // controls convergence criteria between iterations
     positive: Option<bool>, // enforces non-negativity constraint
     solve_method: Option<SolveMethod>,
 ) -> Array1<f64> {
-    let l1_ratio = l1_ratio.unwrap_or(0.5);
+    let l1_ratio = l1_ratio.unwrap_or(0.0);
     let max_iter = max_iter.unwrap_or(1_000);
     let tol = tol.unwrap_or(0.00001);
     let positive = positive.unwrap_or(false);
@@ -394,7 +409,7 @@ pub fn solve_elastic_net(
         for Elastic Net / Lasso problems."
         ),
     }
-    assert!(alpha > 0., "'alpha' must be strictly positive");
+    assert!(alpha >= 0., "alpha must be non-negative");
     assert!(
         (0.0..=1.).contains(&l1_ratio),
         "'l1_ratio' must be strictly between 0. and 1."
@@ -402,78 +417,40 @@ pub fn solve_elastic_net(
 
     let (n_samples, n_features) = (x.shape()[0], x.shape()[1]);
     let mut w = Array1::<f64>::zeros(n_features);
-    let xtx = x.t().dot(x);
-    let mut residuals = y.to_owned(); // Initialize residuals
-    let alpha = alpha * n_samples as f64;
-
-    // Do cyclic coordinate descent
-    if solve_method == SolveMethod::CD {
-        for _ in 0..max_iter {
-            let w_old = w.clone();
-            for j in 0..n_features {
-                let xj = x.slice(s![.., j]);
-                // Naive update: add contribution of current feature to residuals
-                residuals = &residuals + &xj * w[j];
-                // Apply soft thresholding: compute updated weights
-                w[j] = soft_threshold(&xj.dot(&residuals.view()), alpha * l1_ratio, positive)
-                    / (xtx[[j, j]] + alpha * (1.0 - l1_ratio));
-                // Naive update: subtract contribution of current feature from residuals
-                residuals = &residuals - &xj * w[j];
-            }
-
-            if (&w - &w_old)
-                .view()
-                .insert_axis(Axis(0))
-                .into_faer()
-                .norm_l2()
-                < tol
-            {
-                break;
-            }
-        }
+    let mut residuals = y.to_owned();
+    // The Ridge API uses unnormalized RSS, including positive Ridge.
+    let alpha = if l1_ratio == 0.0 {
+        alpha
     } else {
-        // Do Coordinate Descent w/ Active Set
-        // Initialize active set indices
-        let mut active_indices: Vec<usize> = (0..n_features).collect();
-
-        for _ in 0..max_iter {
-            let w_old = w.clone();
-
-            // // randomly shuffle a copy of the active set
-            // let mut active_indices_shuffle = active_indices.clone();
-            // let mut rng = rand::thread_rng();
-            // active_indices_shuffle.shuffle(&mut rng);
-
-            for j in active_indices.clone() {
-                let xj = x.slice(s![.., j]);
-                // Naive update: add contribution of current feature to residuals
-                residuals = &residuals + &xj * w[j];
-
-                // Apply soft thresholding: compute updated weights
-                w[j] = soft_threshold(&xj.dot(&residuals.view()), alpha * l1_ratio, positive)
-                    / (xtx[[j, j]] + alpha * (1.0 - l1_ratio));
-
-                // Naive update: subtract contribution of current feature from residuals
-                residuals = &residuals - &xj * w[j];
-
-                // Check if weight for feature j has converged to zero and remove index from active set
-                if w[j].abs() < tol {
-                    if let Ok(pos) = active_indices.binary_search(&j) {
-                        active_indices.remove(pos);
-                    }
-                }
+        alpha * n_samples as f64
+    };
+    let l1 = alpha * l1_ratio;
+    let l2 = alpha * (1.0 - l1_ratio);
+    let norms = x.map_axis(Axis(0), |col| col.dot(&col));
+    let mut full_sweep = true;
+    for _ in 0..max_iter {
+        let mut change = 0.0;
+        for j in 0..n_features {
+            if norms[j] == 0.0 || (!full_sweep && w[j] == 0.0) {
+                continue;
             }
-
-            if (&w - &w_old)
-                .view()
-                .insert_axis(Axis(0))
-                .into_faer()
-                .norm_l2()
-                < tol
-            {
-                break;
+            let column = x.column(j);
+            let score = column.dot(&residuals) + norms[j] * w[j];
+            let updated = soft_threshold(&score, l1, positive) / (norms[j] + l2);
+            let delta = updated - w[j];
+            if delta != 0.0 {
+                residuals.scaled_add(-delta, &column);
+                w[j] = updated;
+                change += delta * delta;
             }
         }
+        // Correlated features can become active after other coefficients move.
+        // Verify convergence on all coordinates before terminating.
+        let converged = change.sqrt() < tol;
+        if full_sweep && converged {
+            break;
+        }
+        full_sweep = solve_method == SolveMethod::CD || converged;
     }
 
     w
@@ -718,7 +695,8 @@ impl RollingOLSUpdate for NonWoodburyState {
     }
 
     fn solve(&mut self) -> Array1<f64> {
-        solve_normal_equations(&self.xtx, &self.xty, None, Some(SolveMethod::LU))
+        solve_normal_equations(&self.xtx, &self.xty, None)
+            .unwrap_or_else(|| solve_ols_svd(&self.xty, &self.xtx, None))
     }
 }
 
@@ -840,6 +818,7 @@ pub fn solve_rolling_ols(
     min_periods: Option<usize>,
     use_woodbury: Option<bool>,
     alpha: Option<f64>,
+    free_intercept: bool,
     is_valid: &[bool],
     null_policy: NullPolicy,
 ) -> Array2<f64> {
@@ -852,169 +831,66 @@ pub fn solve_rolling_ols(
     let mut coefficients = Array2::from_elem((n, k), f64::NAN);
     let alpha = alpha.unwrap_or(0.0);
 
-    // we allow the user to pass a min_periods < k, but this may result in
-    // unstable warm-up coefficients - so warn the user.
-    if !(min_periods >= k && min_periods <= window_size) {
-        #[cfg(debug_assertions)]
-        println!(
-            "warning: min_periods should be greater or equal to the number of regressors \
-                  in the model and less than or equal to the window size otherwise \
-                  estimated parameters may be unstable!"
-        )
-    };
-
-    // Update 'min_periods_valid' to point to the index location of the nth valid observation.
-    // E.g. if user passed min_periods=2 and data validity if [false, false, true, true, ...],
-    // the updated value would be '3' (the 4th element).
-    let mut min_periods_valid = min_periods;
-    let mut n_valid = 0;
-    for (i, &valid) in is_valid.iter().enumerate() {
-        if valid {
-            n_valid += 1;
-        }
-        if n_valid == min_periods {
-            min_periods_valid = i + 1;
-            break;
-        }
-    }
-
-    if n < max(n_valid, min_periods) {
-        #[cfg(debug_assertions)]
-        println!(
-            "warning: number of valid observations detected is less than 'min_periods' set, \
-             returning NaN coefficients!"
-        );
-        return Array2::from_elem((n, k), f64::NAN);
-    }
-
-    // initialize a deque holding last 'window' valid indices
-    let mut is_valid_history: VecDeque<usize> = VecDeque::with_capacity(window_size);
-
-    // Initialize X^T X, X^T Y, and deque window -- filtering for the first min_periods
-    // valid observations.
-    let mut xtx = Array2::<f64>::zeros((k, k));
-    let mut xty = Array1::<f64>::zeros(k);
-    for i in 0..min_periods_valid {
-        if is_valid[i] {
-            let x_i = x.row(i); // K x 1
-            let y_i = y[i];
-            xtx += &outer_product(&x_i, &x_i); // K x K
-            xty = xty + &x_i * y_i;
-
-            // add index of (valid) warm-up observations
-            if is_valid_history.len() != window_size {
-                is_valid_history.push_back(i)
-            }
-        }
-    }
-
-    // optionally add a ridge penalty
-    if alpha > 0. {
-        xtx += &(Array2::<f64>::eye(k) * alpha)
-    }
-
-    // initialize state object
-    let mut state = if use_woodbury {
-        let xtx_inv = inv(&xtx, false);
-        let state = WoodburyState::new(xtx_inv, xty);
-        RollingOLSState::Woodbury(state)
-    } else {
-        let state = NonWoodburyState::new(xtx, xty);
-        RollingOLSState::NonWoodbury(state)
-    };
-
-    // compute and assign warm-up coefficients
-    let coef_warmup = state.solve();
-    let mut coefficients_i = coef_warmup.clone();
-    coefficients
-        .slice_mut(s![min_periods_valid - 1, ..])
-        .assign(&coef_warmup);
-
-    // 1) handle 'drop' mode: this matches literally dropping invalid data,
-    // computing rolling window estimates, and then re-aligning to original data -- but faster!
-    if matches!(
+    // A fixed window expires rows by position. Drop policies instead retain
+    // the last window_size valid observations regardless of their positions.
+    let fixed = matches!(
         null_policy,
-        NullPolicy::Drop | NullPolicy::DropZero | NullPolicy::DropYZeroX
-    ) {
-        let mut is_saturated = is_valid_history.len() == window_size;
-        // Slide the window and update coefficients
-        for i in min_periods_valid..n {
-            // update XTX w/ latest data point
-            if is_valid[i] {
-                let x_new = x.row(i);
-                let y_new = y[i];
-
-                // subtract old and add new: if window is saturated
-                if is_saturated {
-                    let i_start = is_valid_history[0];
-                    let x_prev = x.row(i_start);
-                    let y_prev = y[i_start];
-                    state.update(x_new, y_new, Some(x_prev), Some(y_prev));
-                    is_valid_history.pop_front();
-                } else {
-                    // just add the new observations
-                    state.update(x_new, y_new, None, None);
-                }
-
-                // update new coefficients
-                coefficients_i = state.solve();
-                coefficients.slice_mut(s![i, ..]).assign(&coefficients_i);
-
-                // add new observations to deque
-                is_valid_history.push_back(i);
-
-                // check if window is saturated with enough valid observations
-                if !is_saturated {
-                    is_saturated = is_valid_history.len() == window_size;
-                }
-            } else {
-                // forward fill last coefficients
-                coefficients.slice_mut(s![i, ..]).assign(&coefficients_i);
-            }
+        NullPolicy::DropWindow | NullPolicy::Ignore | NullPolicy::Zero
+    );
+    let mut rows = VecDeque::<usize>::with_capacity(window_size.min(n));
+    let mut state: Option<RollingOLSState> = None;
+    let mut beta = Array1::from_elem(k, f64::NAN);
+    for i in 0..n {
+        let expired = if fixed {
+            rows.front().is_some_and(|&first| i - first >= window_size)
+        } else {
+            is_valid[i] && rows.len() == window_size
+        };
+        let old = if expired { rows.pop_front() } else { None };
+        if is_valid[i] {
+            rows.push_back(i);
         }
-    } else {
-        // 2) handle 'drop_window' mode (this matches statsmodels: mode=drop)
-        for i in min_periods_valid..n {
-            let i_start = i.saturating_sub(window_size);
-            let is_valid_i = is_valid[i];
-            let is_valid_i_start = is_valid[i_start];
-
-            let n_valid_window = is_valid[i_start + 1..i + 1]
-                .iter()
-                .filter(|&&valid| valid)
-                .count();
-
-            // do a rank 2 update
-            if is_valid_i {
-                let x_new = x.row(i);
-                let y_new = y[i];
-                // window is saturated and both ends are valid: do rolling [rank 2 update]
-                if (i >= window_size) & is_valid_i_start {
-                    let x_prev = x.row(i_start);
-                    let y_prev = y[i_start];
-                    state.update(x_new, y_new, Some(x_prev), Some(y_prev));
-                } else {
-                    // only new observation is valid : do expanding [rank 1 update]
-                    state.update(x_new, y_new, None, None);
+        if rows.len() < min_periods {
+            // Rebuild on recovery. Downdating a Woodbury inverse through an
+            // empty or undersized window can corrupt every subsequent fit.
+            state = None;
+        } else if is_valid[i] || expired {
+            if let Some(current) = &mut state {
+                if is_valid[i] {
+                    current.update(x.row(i), y[i], old.map(|j| x.row(j)), old.map(|j| y[j]));
+                } else if let Some(j) = old {
+                    current.subtract(x.row(j), y[j]);
                 }
-                // only update coefficients if the window contains at least min_period obs
-                if n_valid_window >= n_valid {
-                    coefficients_i = state.solve();
-                }
-            } else if is_valid_i_start & !is_valid_i & (i >= window_size) {
-                // only last observation is valid: subtract it
-                let x_prev = x.row(i_start);
-                let y_prev = y[i_start];
-                state.subtract(x_prev, y_prev);
-                // only update coefficients if the window contains at least min_period obs
-                if n_valid_window >= n_valid {
-                    coefficients_i = state.solve();
+                // A singular downdate invalidates the inverse even if the
+                // next window will have full rank. Restart from current rows.
+                if let RollingOLSState::Woodbury(w) = current {
+                    if w.xtx_inv.diag().iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                        state = None;
+                    }
                 }
             }
-
-            coefficients.slice_mut(s![i, ..]).assign(&coefficients_i);
+            let current = state.get_or_insert_with(|| {
+                let mut xtx = Array2::<f64>::zeros((k, k));
+                let mut xty = Array1::<f64>::zeros(k);
+                for &j in &rows {
+                    let row = x.row(j);
+                    xtx += &outer_product(&row, &row);
+                    xty.scaled_add(y[j], &row);
+                }
+                for j in 0..k - usize::from(free_intercept) {
+                    xtx[(j, j)] += alpha;
+                }
+                if use_woodbury && (alpha > 0.0 || rows.len() >= k) {
+                    if let Ok(factor) = xtx.view().into_faer().cholesky(Side::Lower) {
+                        let inverse = factor.inverse().as_ref().into_ndarray().to_owned();
+                        return RollingOLSState::Woodbury(WoodburyState::new(inverse, xty));
+                    }
+                }
+                RollingOLSState::NonWoodbury(NonWoodburyState::new(xtx, xty))
+            });
+            beta = current.solve();
         }
+        coefficients.row_mut(i).assign(&beta);
     }
-
     coefficients
 }

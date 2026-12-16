@@ -117,6 +117,9 @@ class LeastSquares:
     def ridge(self, *features: ExprOrStr, alpha: float, **kwargs) -> pl.Expr:
         """Performs ridge regression. Alias for `least_squares`.
 
+        An automatically added intercept is unpenalized for unconstrained Ridge.
+        Pass `penalize_intercept=True` for the previous behavior.
+
         :param features: Variable number of feature expressions.
         :param alpha: L2 regularization parameter. Must be non-negative.
         :param kwargs: additional kwargs passed to `least_squares` function.
@@ -214,6 +217,7 @@ class LeastSquares:
         min_periods: Optional[int] = None,
         use_woodbury: Optional[bool] = None,
         alpha: Optional[float] = None,
+        penalize_intercept: bool = False,
     ):
         """Performs rolling window least squares estimation by incrementally updating its state.
 
@@ -243,6 +247,7 @@ class LeastSquares:
                              if number of features is large.
                              Defaults to None: which triggers Woodbury updates if num_features > 60.
         :param alpha: L2 Regularization strength. Default is 0.0.
+        :param penalize_intercept: Include the automatically added intercept in the penalty.
         """
         return compute_rolling_least_squares(
             self._expr,
@@ -255,6 +260,7 @@ class LeastSquares:
                 min_periods=min_periods,
                 use_woodbury=use_woodbury,
                 alpha=alpha,
+                penalize_intercept=penalize_intercept,
                 null_policy=null_policy,
             ),
         )
@@ -266,9 +272,13 @@ class LeastSquares:
         features, add_intercept = build_expressions_from_patsy_formula(
             formula, include_dependent_variable=False
         )
-        if kwargs.get("half_life"):
+        if (
+            "half_life" in kwargs
+            or "initial_state_mean" in kwargs
+            or "initial_state_covariance" in kwargs
+        ):
             return self.rls(*features, add_intercept=add_intercept, **kwargs)
-        elif kwargs.get("window_size"):
+        elif "window_size" in kwargs:
             return self.rolling_ols(*features, add_intercept=add_intercept, **kwargs)
         else:
             return self.least_squares(*features, add_intercept=add_intercept, **kwargs)
@@ -292,6 +302,8 @@ class LeastSquares:
         features, add_intercept = build_expressions_from_patsy_formula(
             formula, include_dependent_variable=False
         )
-        has_const = any(f.meta.output_name == "const" for f in features)
+        has_const = any(
+            f.meta.output_name(raise_if_undetermined=False) == "const" for f in features
+        )
         add_intercept &= not has_const
         return self.predict(*features, name=name, add_intercept=add_intercept)

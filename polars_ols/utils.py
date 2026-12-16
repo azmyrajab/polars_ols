@@ -92,7 +92,7 @@ def build_expressions_from_patsy_formula(
         assert len(desc.lhs_termlist) == 0, "can not provide LHS variables in this context"
         terms = desc.rhs_termlist
 
-    add_intercept: bool = "-1" not in formula
+    add_intercept = pa.INTERCEPT in desc.rhs_termlist
 
     expressions = []
     for term in terms:
