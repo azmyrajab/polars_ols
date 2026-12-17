@@ -44,6 +44,7 @@ __all__ = [
     "OutputMode",
     "RollingOutputMode",
     "SolveMethod",
+    "CovType",
 ]
 
 NullPolicy = Literal[
@@ -58,6 +59,7 @@ NullPolicy = Literal[
 ]
 OutputMode = Literal["predictions", "residuals", "coefficients", "statistics"]
 RollingOutputMode = Literal["predictions", "residuals", "coefficients", "window_residuals"]
+CovType = Literal["nonrobust", "HC0", "HC1", "HC2", "HC3"]
 SolveMethod = Literal["qr", "svd", "chol", "lu", "cd", "cd_active_set"]
 
 _VALID_NULL_POLICIES: Set[NullPolicy] = set(get_args(NullPolicy))
@@ -97,6 +99,8 @@ class OLSKwargs(Kwargs):
             Defaults to None, where a recommended default method is chosen based on problem
             specifics.
         penalize_intercept: Apply the Ridge penalty to an automatically added intercept.
+        confidence_level: Two-sided coefficient confidence level, default 0.95.
+        cov_type: Covariance estimator for OLS/WLS statistics. Defaults to "nonrobust".
         rcond: Optional float specifying cut-off ratio for small singular values. Only relevant for
                "SVD" solve methods. Defaults to None, where it is chosen as per
                 numpy lstsq convention.
@@ -110,6 +114,8 @@ class OLSKwargs(Kwargs):
     solve_method: Optional[SolveMethod] = None
     rcond: Optional[float] = None
     penalize_intercept: bool = False
+    cov_type: CovType = "nonrobust"
+    confidence_level: float = 0.95
 
     def __post_init__(self):
         if self.alpha is not None and (not isfinite(self.alpha) or self.alpha < 0):
@@ -125,6 +131,12 @@ class OLSKwargs(Kwargs):
                 supported = {"svd", "chol", "lu", "qr"}
             if self.solve_method not in supported:
                 raise ValueError(f"solve_method must be one of {sorted(supported)} for this model")
+        if not 0 < self.confidence_level < 1:
+            raise ValueError("confidence_level must be strictly between 0 and 1")
+        if self.cov_type not in get_args(CovType):
+            raise ValueError(f"cov_type must be one of {get_args(CovType)}")
+        if self.cov_type != "nonrobust" and (self.alpha or self.positive or self.l1_ratio):
+            raise ValueError("Robust covariance requires unconstrained OLS or WLS")
         valid_ols_policies = _VALID_NULL_POLICIES - {"drop_window"}
         # 'drop_window' is specific to rolling window models.
         assert self.null_policy in valid_ols_policies, (
@@ -252,6 +264,12 @@ def _register_least_squares_plugin(
     **kwargs,
 ):
     # pre-process features and targets prior to fitting
+    if (
+        isinstance(ols_kwargs, OLSKwargs)
+        and (ols_kwargs.cov_type != "nonrobust" or ols_kwargs.confidence_level != 0.95)
+        and mode != "statistics"
+    ):
+        raise ValueError("Covariance and confidence options require mode='statistics'")
     target = parse_into_expr(target)
     target_fit, features_fit, sqrt_w, added = _pre_process_data(target, *features, **kwargs)
     plugin_kwargs = _plugin_kwargs(ols_kwargs, added)

@@ -11,7 +11,7 @@ use crate::least_squares::{
     solve_elastic_net, solve_multi_target, solve_ols, solve_recursive_least_squares, solve_ridge,
     solve_rolling_ols, CenteredRidge, NullPolicy, SolveMethod,
 };
-use crate::statistics::fit_statistics;
+use crate::statistics::{fit_statistics, CovType, StatisticsOptions};
 
 /// Validate weights before scaling any targets or features, including coefficients-only fits.
 #[polars_expr(output_type=Float64)]
@@ -321,6 +321,9 @@ fn handle_nulls(
 
 #[derive(Deserialize)]
 pub struct OLSKwargs {
+    #[serde(default)]
+    cov_type: CovType,
+    confidence_level: f64,
     alpha: Option<f64>,
     #[serde(default)]
     free_intercept: bool,
@@ -533,6 +536,20 @@ fn statistics_struct_dtype(_input_fields: &[Field]) -> PolarsResult<Field> {
             "p_values".into(),
             DataType::List(Box::new(DataType::Float64)),
         ),
+        Field::new("n_obs".into(), DataType::UInt64),
+        Field::new("df_model".into(), DataType::Float64),
+        Field::new("df_resid".into(), DataType::Float64),
+        Field::new("adjusted_r2".into(), DataType::Float64),
+        Field::new("f_statistic".into(), DataType::Float64),
+        Field::new("f_p_value".into(), DataType::Float64),
+        Field::new(
+            "ci_lower".into(),
+            DataType::List(Box::new(DataType::Float64)),
+        ),
+        Field::new(
+            "ci_upper".into(),
+            DataType::List(Box::new(DataType::Float64)),
+        ),
     ];
 
     // Create a struct type field with the defined fields
@@ -563,14 +580,19 @@ fn least_squares_statistics(inputs: &[Series], kwargs: OLSKwargs) -> PolarsResul
             && !kwargs.positive.unwrap_or(false) && kwargs.l1_ratio.unwrap_or(0.0) == 0.0,
         ComputeError: "statistics require unconstrained OLS or Ridge with finite non-negative alpha"
     );
+    polars_ensure!(lambda == 0.0 || kwargs.cov_type == CovType::Nonrobust, ComputeError: "Robust covariance requires OLS or WLS");
     let explicit = !matches!(kwargs.solve_method.as_deref(), None | Some("svd"));
     let (coefficients, residual_metrics, feature_metrics) = fit_statistics(
         &x_fit,
         &y_fit,
-        lambda,
-        kwargs.rcond,
+        StatisticsOptions {
+            alpha: lambda,
+            rcond: kwargs.rcond,
+            free_intercept: kwargs.free_intercept,
+            cov_type: kwargs.cov_type,
+            confidence_level: kwargs.confidence_level,
+        },
         sqrt_weights.as_ref(),
-        kwargs.free_intercept,
         explicit.then_some(|| _get_least_squares_coefficients(&y_fit, &x_fit, kwargs)),
     );
 
@@ -601,6 +623,20 @@ fn least_squares_statistics(inputs: &[Series], kwargs: OLSKwargs) -> PolarsResul
         Series::new(
             "p_values".into(),
             [feature_metrics.p_values.iter().collect::<Series>()],
+        ),
+        Series::new("n_obs".into(), &[y_fit.len() as u64]),
+        Series::new("df_model".into(), &[residual_metrics.df_model]),
+        Series::new("df_resid".into(), &[residual_metrics.df_resid]),
+        Series::new("adjusted_r2".into(), &[residual_metrics.adjusted_r2]),
+        Series::new("f_statistic".into(), &[residual_metrics.f_statistic]),
+        Series::new("f_p_value".into(), &[residual_metrics.f_p_value]),
+        Series::new(
+            "ci_lower".into(),
+            [feature_metrics.ci_lower.iter().collect::<Series>()],
+        ),
+        Series::new(
+            "ci_upper".into(),
+            [feature_metrics.ci_upper.iter().collect::<Series>()],
         ),
     ];
     Ok(StructChunked::from_series("statistics".into(), 1, fields.iter())?.into_series())

@@ -1544,6 +1544,11 @@ def test_ridge_statistics(scale, alpha, weighted, penalize):
     np.testing.assert_allclose(stats["standard_errors"], se)
     np.testing.assert_allclose(stats["t_values"], beta / se)
     np.testing.assert_allclose(stats["p_values"], 2 * student_t.sf(abs(beta / se), dof))
+    assert stats["df_resid"] == pytest.approx(dof)
+    assert np.isnan(stats["f_statistic"]) and np.isnan(stats["adjusted_r2"])
+    margin = student_t.ppf(0.975, dof) * se
+    np.testing.assert_allclose(stats["ci_lower"], beta - margin)
+    np.testing.assert_allclose(stats["ci_upper"], beta + margin)
 
 
 @pytest.mark.parametrize("window", [False, True])

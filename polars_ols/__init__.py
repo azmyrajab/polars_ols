@@ -5,6 +5,7 @@ from typing import List, Optional, Union
 import polars as pl
 
 from polars_ols.least_squares import (
+    CovType,
     NullPolicy,
     OLSKwargs,
     OutputMode,
@@ -23,6 +24,7 @@ from polars_ols.utils import build_expressions_from_patsy_formula
 
 __all__ = [
     "LeastSquares",
+    "CovType",
     "compute_least_squares",
     "compute_least_squares_from_formula",
     "compute_multi_target_least_squares",
