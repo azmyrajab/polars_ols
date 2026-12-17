@@ -1,11 +1,23 @@
 # Polars OLS
-## Least squares extension in Polars
 
-Supports linear model estimation in [Polars](https://www.pola.rs/).
+Fit linear models directly in Polars expressions, including grouped, rolling
+and recursive regressions. The solvers run in Rust.
 
-This package provides efficient rust implementations of common linear
-regression variants (OLS, WLS, Ridge, Elastic Net, Non-negative least squares, Recursive least squares) and exposes
-them as simple polars expressions which can easily be integrated into your workflow.
+[Changelog](https://github.com/azmyrajab/polars_ols/blob/main/CHANGELOG.md) · [Releases](https://github.com/azmyrajab/polars_ols/releases) · [PyPI](https://pypi.org/project/polars-ols/)
+
+### New in 1.2.0
+
+Use `mode="statistics"` for model summaries and coefficient confidence intervals.
+OLS and WLS support robust standard errors with `cov_type="HC3"` or HC0–HC2.
+**OLS and WLS without a constant column now report uncentered R².**
+
+### Upgrading to 1.x
+
+You need **Python 3.11+** and **Polars >=2.2,<3**. In 1.1.0, unconstrained
+Ridge leaves automatically added intercepts unpenalized by default. Pass
+`penalize_intercept=True` to reproduce earlier results. The
+[1.1.0 release notes](https://github.com/azmyrajab/polars_ols/releases/tag/v1.1.0)
+also cover corrections to statistics and rolling fits.
 
 ### Why?
 
@@ -22,7 +34,6 @@ Chain least squares formulae like any other expression in polars.
 Installation
 ------------
 
-Version 1.x requires Python 3.11+ and Polars 2.2 or later in the 2.x series.
 Use the 0.x releases for older environments. Install `polars-ols[formula]` to use Patsy formulas.
 
 All platforms now use faer for SVD. The benchmark results below predate this change.
@@ -166,6 +177,43 @@ shape: (5, 6)
 
 For OLS, WLS and Ridge, use `mode="statistics"` to get fit metrics and coefficient statistics.
 
+**Model summaries and confidence intervals**
+
+The statistics struct includes the following fields in addition to the fitted
+coefficients, error metrics and coefficient tests.
+
+| Field | Meaning |
+| --- | --- |
+| `n_obs` | Number of rows used after null handling, including zero-weight rows |
+| `df_model` | Design rank excluding a nonzero constant column |
+| `df_resid` | Residual degrees of freedom, effective for Ridge |
+| `adjusted_r2` | R² adjusted for residual degrees of freedom |
+| `f_statistic`, `f_p_value` | Joint test that all nonconstant coefficients are zero |
+| `ci_lower`, `ci_upper` | Two-sided coefficient interval bounds in `feature_names` order |
+
+Intervals default to 95%. Set `confidence_level` to a fraction strictly between
+zero and one. OLS and WLS use centered R² when the design includes a nonzero
+constant column and uncentered R² otherwise. The default covariance gives
+the classical F-test. Robust covariance gives a joint Wald F-test.
+
+**Robust standard errors for OLS and WLS**
+
+```python
+df.select(
+    pl.col("y").least_squares.ols(
+        "x1", "x2", add_intercept=True, mode="statistics", cov_type="HC3", confidence_level=0.90
+    )
+)
+```
+
+Choose `HC0` for the basic residual-based estimator, `HC1` for a degrees-of-freedom
+correction, or `HC2` and `HC3` for leverage corrections. The default is
+`nonrobust`. P-values use a Student t distribution with residual degrees of
+freedom, matching statsmodels with `use_t=True`. If an observation has unit
+leverage, HC2 and HC3 return `NaN` for inference while preserving the fit.
+
+**Ridge statistics**
+
 For unconstrained Ridge, `add_intercept=True` now leaves the automatically added
 intercept unpenalized, including in formulas, weighted fits, multi-target fits
 and rolling windows. To reproduce the previous behavior, pass
@@ -178,14 +226,15 @@ For Ridge, the residual degrees of freedom are `n - tr(H)`, where
 `H = X A Xᵀ` and `A = (XᵀX + αP)⁻¹`. The diagonal penalty matrix `P` has ones for penalized
 features and zero for an unpenalized intercept. The estimated coefficient covariance is
 `(RSS / (n - tr(H))) A XᵀX A`. For weighted fits, these expressions use the
-weight-scaled design and response. Ridge t-values and p-values are approximate
-because regularization biases the estimates.
+weight-scaled design and response. Ridge t-values, p-values and confidence
+intervals are approximate because regularization biases the estimates.
+Ridge returns `NaN` for `df_model`, adjusted R² and the F-test fields.
 
 In grouped regressions, a group with a constant response gets `NaN` for R² and
 coefficient inference (standard errors, t-values and p-values). Rank-deficient
 OLS and WLS fits return minimum-norm coefficients. Their inference fields are
 `NaN`, as are those of fits with no residual degrees of freedom. Groups with no
-rows left after filtering get `NaN` for all numeric results. Other groups are
+rows left after filtering get `n_obs=0` and `NaN` for the estimates. Other groups are
 evaluated normally.
 
 ```python
@@ -193,7 +242,17 @@ statistics = (
     df.select(
         pl.col("y").least_squares.ols(pl.col("x1", "x2"), mode="statistics", add_intercept=True)
     )
-    .unnest("statistics")  # results stored in a nested series by default
+    .unnest("statistics")
+    .select(
+        "r2",
+        "mae",
+        "mse",
+        "feature_names",
+        "coefficients",
+        "standard_errors",
+        "t_values",
+        "p_values",
+    )
     .explode(["feature_names", "coefficients", "standard_errors", "t_values", "p_values"])
 )
 
