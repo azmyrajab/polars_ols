@@ -169,3 +169,30 @@ def test_extrapolation_on_missing_target(policy):
         kwargs = {"window_size": 2} if fit == ls.rolling_ols else {}
         predictions = df.select(fit("x", null_policy=policy, **kwargs)).to_series()
         assert predictions[1] == pytest.approx(2 * predictions[0])
+
+
+@pytest.mark.parametrize("null_policy", ["zero", "drop", "ignore"])
+def test_predict_preserves_null_rolling_coefficients(null_policy):
+    df = pl.DataFrame({"x": [1.0, 2.0, 3.0, 4.0], "y": [4.0, 6.0, 8.0, 10.0]})
+    fit = pl.col("y").least_squares.rolling_ols
+    options = {"window_size": 3, "min_periods": 3, "add_intercept": True}
+    result = df.with_columns(fit("x", mode="coefficients", **options)).select(
+        direct=fit("x", **options),
+        predicted=pl.col("coefficients").least_squares.predict(
+            "x", add_intercept=True, null_policy=null_policy
+        ),
+    )
+    assert result["predicted"].to_list()[:2] == [None, None]
+    assert result["predicted"].mean() == pytest.approx(result["direct"].mean())
+    np.testing.assert_allclose(result["predicted"], result["direct"])
+
+
+def test_predict_distinguishes_missing_coefficients_from_features_and_nan():
+    df = pl.DataFrame(
+        {"x": [1.0, None, 3.0], "slope": [None, 2.0, float("nan")], "const": [1.0] * 3}
+    )
+    coefficients = pl.struct(pl.col("slope").alias("x"), "const")
+    predicted = df.select(coefficients.least_squares.predict("x", add_intercept=True)).to_series()
+    assert predicted[0] is None
+    assert predicted[1] == 1.0
+    assert np.isnan(predicted[2])
