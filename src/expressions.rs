@@ -1004,9 +1004,19 @@ fn predict(inputs: &[Series], kwargs: PredictKwargs) -> PolarsResult<Series> {
     let coefficients: Array2<f64> = construct_features_array(&fields, false);
     let predictions = (&features * &coefficients).sum_axis(Axis(1)).to_vec();
 
-    if null_policy == NullPolicy::Drop {
-        // If user has opted for "Drop" policy: mask predictions
-        let is_valid = compute_is_valid_mask(inputs, &null_policy, None).unwrap();
+    // A rolling fit can return a valid struct with null fields before min_periods.
+    // The feature fill policy does not supply missing coefficients.
+    let mut validity = (null_policy == NullPolicy::Drop)
+        .then(|| compute_is_valid_mask(inputs, &null_policy, None).unwrap());
+    for field in fields.iter().filter(|field| field.null_count() > 0) {
+        let present = field.is_not_null();
+        validity = Some(match validity {
+            Some(mask) => mask & present,
+            None => present,
+        });
+    }
+
+    if let Some(is_valid) = validity {
         Ok(Series::new(
             inputs[0].name().clone(),
             mask_predictions(predictions, &is_valid),
